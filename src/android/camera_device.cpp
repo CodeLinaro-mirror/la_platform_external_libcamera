@@ -12,7 +12,12 @@
 #include <fstream>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
+
+#ifdef HAVE_ANDROID_OS
+#include <cutils/properties.h>
+#endif
 
 #include <libcamera/base/log.h>
 #include <libcamera/base/span.h>
@@ -41,6 +46,8 @@ using namespace libcamera;
 LOG_DECLARE_CATEGORY(HAL)
 
 namespace {
+
+const std::vector<uint32_t> kDuplicatedMetadata = { ANDROID_LENS_FOCUS_RANGE };
 
 /*
  * \struct Camera3StreamConfig
@@ -1020,7 +1027,7 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	if (settings.getEntry(ANDROID_CONTROL_AF_REGIONS, &entry)) {
 		const int32_t *data = entry.data.i32;
 		std::vector<Rectangle> afWindows;
-		for (size_t i = 0; i < entry.count; i++) {
+		for (size_t i = 0; i + 4 < entry.count; i += 5) {
 			size_t j = i * 5;
 			afWindows.push_back(Rectangle{
 				data[j], data[j + 1],
@@ -1678,7 +1685,7 @@ void CameraDevice::requestComplete(Request *request)
 	 * the submission order of the requests. Create a result as the final
 	 * result which is guranteed be sent in order by CompleteRequestDescriptor().
 	 */
-	result->resultMetadata_ = getFinalResultMetadata(camera3Request->settings_,
+	result->resultMetadata_ = getFinalResultMetadata(camera3Request,
 							 request->metadata());
 	result->metadataPackIndex_ = CameraCapabilities::MaxMetadataPackIndex;
 
@@ -2201,8 +2208,9 @@ void CameraDevice::generateJpegExifMetadata(Camera3RequestDescriptor *request,
  * Produce a result metadata for the final result.
  */
 std::unique_ptr<CameraMetadata>
-CameraDevice::getFinalResultMetadata(const CameraMetadata &settings,
-				     const libcamera::ControlList &metadata) const
+CameraDevice::getFinalResultMetadata(
+	Camera3RequestDescriptor *camera3Request,
+	const libcamera::ControlList &metadata) const
 {
 	camera_metadata_ro_entry_t entry;
 	bool found;
@@ -2226,6 +2234,16 @@ CameraDevice::getFinalResultMetadata(const CameraMetadata &settings,
 		LOG(HAL, Error) << "Failed to allocate result metadata";
 		return nullptr;
 	}
+
+	std::unordered_set<uint32_t> tagsToAvoid;
+	for (const auto &partialResult : camera3Request->partialResults_) {
+		for (auto tag : kDuplicatedMetadata) {
+			if (partialResult->resultMetadata_->hasEntry(tag))
+				tagsToAvoid.insert(tag);
+		}
+	}
+
+	resultMetadata->addTagsToAvoid(tagsToAvoid);
 
 	if (!metadata.contains(controls::draft::AE_STATE))
 		resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE,
@@ -2259,6 +2277,8 @@ CameraDevice::getFinalResultMetadata(const CameraMetadata &settings,
 	int32_t value32 = 0;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
 				 value32);
+
+	const CameraMetadata &settings = camera3Request->settings_;
 
 	if (settings.getEntry(ANDROID_CONTROL_AE_LOCK, &entry)) {
 		value = *entry.data.u8;
@@ -2481,6 +2501,15 @@ void CameraDevice::cameraDisconnected()
 
 void CameraDevice::queryManufacturerInfo()
 {
+#ifdef HAVE_ANDROID_OS
+	char model[255] = { '\0' };
+	property_get("ro.product.model", model, defaultModel_.c_str());
+	model_ = model;
+
+	char maker[255] = { '\0' };
+	property_get("ro.product.manufacturer", maker, defaultMaker_.c_str());
+	maker_ = maker;
+#else
 	/* \todo Support getting properties on Android */
 	std::ifstream fstream("/var/cache/camera/camera.prop");
 	if (!fstream.is_open())
@@ -2499,4 +2528,5 @@ void CameraDevice::queryManufacturerInfo()
 		else if (!key.compare("ro.product.manufacturer"))
 			maker_ = val;
 	}
+#endif
 }
