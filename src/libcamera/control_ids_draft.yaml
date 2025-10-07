@@ -456,6 +456,14 @@ controls:
 
         \sa ANDROID_LENS_FOCUS_DISTANCE
 
+  - LensFocusRange:
+      type: float
+      description: |
+        The range of scene distances in sharp focus (depth of field)
+
+        \sa ANDROID_LENS_FOCUS_RANGE
+      size: [2]
+
   - LensState:
       type: int32_t
       description: |
@@ -480,6 +488,13 @@ controls:
         Enable or disable Multi Frame Noise Reduction for Still Capture.
 
         \sa NoiseReductionMode
+
+  - EnableZsl:
+      type: bool
+      description: |
+        Enable or disable Zero Shutter Lag for Still Capture.
+
+        \sa ANDROID_CONTROL_ENABLE_ZSL
 
   - FaceDetectMode:
       type: int32_t

@@ -667,7 +667,8 @@ int CameraCapabilities::initializeStreamConfigurations()
 			maxFrameDuration = 1e9 / calculateFps(maxFrameDuration);
 
 			//Todo, read resolution and frame duration from table
-			if (res == maxRes) {
+			//Full HD 1080p is mandatory for CTS testAvailableStreamConfigs
+			if (res == maxRes && res.width != 1920 && res.height != 1080) {
 				streamConfigurations_.push_back({
 					res,
 					androidFormat,
@@ -701,7 +702,8 @@ int CameraCapabilities::initializeStreamConfigurations()
 			 */
 			if (androidFormat == HAL_PIXEL_FORMAT_YCbCr_420_888) {
 				//Todo, read resolution and frame duration from table
-				if (res == maxRes) {
+				//Full HD 1080p is mandatory for CTS testAvailableStreamConfigs
+				if (res == maxRes && res.width != 1920 && res.height != 1080) {
 					streamConfigurations_.push_back({
 						res,
 						HAL_PIXEL_FORMAT_BLOB,
@@ -1524,7 +1526,14 @@ int CameraCapabilities::initializeStaticMetadata()
 		if (entry.androidFormat != HAL_PIXEL_FORMAT_BLOB && fps < 30 && entry.resolution != maxRes)
 			continue;
 
+		/*
+                 * Fill correct ranges to AE_AVAILABLE_TARGET_FPS_RANGE to meet
+		 * requirement of CTS testJpegBurst:
+		 * ranges should include (15, X) for still capture.
+                 */
 		availableFps.insert(fps);
+		availableFps.insert(calculateFps(entry.maxFrameDurationNsec));
+
 		/*
 		 * Collect the FPS of the maximum YUV output size to populate
 		 * AE_AVAILABLE_TARGET_FPS_RANGE
@@ -1886,15 +1895,16 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 				  captureIntent);
 
 	{
-		const ControlList &properties = camera_->properties();
-		const Rectangle &rect =
-			properties.get(controls::ScalerCrop).value_or(Rectangle{ 0, 0, 0, 0 });
-		std::vector<int32_t> data{
-			static_cast<int32_t>(rect.x),
-			static_cast<int32_t>(rect.y),
-			static_cast<int32_t>(rect.width),
-			static_cast<int32_t>(rect.height)
-		};
+		const ControlInfoMap &controlsInfo = camera_->controls();
+		const auto scalerCrop = controlsInfo.find(&controls::ScalerCrop);
+		std::vector<int32_t> data(4,0);
+		if(scalerCrop != controlsInfo.end()) {
+			Rectangle maxCrop = scalerCrop->second.max().get<Rectangle>();
+			data[0] = maxCrop.x;
+			data[1] = maxCrop.y;
+			data[2] = maxCrop.width;
+			data[3] = maxCrop.height;
+		}
 		requestTemplate->addEntry(ANDROID_SCALER_CROP_REGION, data);
 	}
 
@@ -2017,6 +2027,35 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateStill() const
 	stillTemplate->updateEntry(ANDROID_CONTROL_AF_MODE, afMode);
 
 	return stillTemplate;
+}
+
+std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateZsl() const
+{
+	std::unique_ptr<CameraMetadata> zslTemplate = requestTemplatePreview();
+	if (!zslTemplate)
+		return nullptr;
+
+	uint8_t noiseReductionMode = ANDROID_NOISE_REDUCTION_MODE_ZERO_SHUTTER_LAG;
+	zslTemplate->updateEntry(ANDROID_NOISE_REDUCTION_MODE,
+				 noiseReductionMode);
+
+	uint8_t colorCorrectionMode = ANDROID_COLOR_CORRECTION_MODE_HIGH_QUALITY;
+	zslTemplate->updateEntry(ANDROID_COLOR_CORRECTION_MODE,
+				 colorCorrectionMode);
+
+	uint8_t edgeMode = ANDROID_EDGE_MODE_ZERO_SHUTTER_LAG;
+	zslTemplate->updateEntry(ANDROID_EDGE_MODE, edgeMode);
+
+	uint8_t hotPixelMode = ANDROID_HOT_PIXEL_MODE_HIGH_QUALITY;
+	zslTemplate->updateEntry(ANDROID_HOT_PIXEL_MODE, hotPixelMode);
+
+	uint8_t shadingMode = ANDROID_SHADING_MODE_HIGH_QUALITY;
+	zslTemplate->updateEntry(ANDROID_SHADING_MODE, shadingMode);
+
+	uint8_t toneMapMode = ANDROID_TONEMAP_MODE_HIGH_QUALITY;
+	zslTemplate->updateEntry(ANDROID_TONEMAP_MODE, toneMapMode);
+
+	return zslTemplate;
 }
 
 std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const

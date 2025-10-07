@@ -12,7 +12,12 @@
 #include <fstream>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
+
+#ifdef HAVE_ANDROID_OS
+#include <cutils/properties.h>
+#endif
 
 #include <libcamera/base/log.h>
 #include <libcamera/base/span.h>
@@ -41,6 +46,8 @@ using namespace libcamera;
 LOG_DECLARE_CATEGORY(HAL)
 
 namespace {
+
+const std::vector<uint32_t> kDuplicatedMetadata = { ANDROID_LENS_FOCUS_RANGE };
 
 /*
  * \struct Camera3StreamConfig
@@ -500,8 +507,12 @@ CameraDevice::CameraDevice(unsigned int id, std::shared_ptr<Camera> camera)
 	camera_->setRequestCompletionMode(Camera::Immediately);
 
 	camera_->requestCompleted.connect(this, &CameraDevice::requestComplete);
-	camera_->partialResultCompleted.connect(this, &CameraDevice::partialResultComplete);
+	camera_->bufferCompleted.connect(this, &CameraDevice::bufferComplete);
+	camera_->metadataAvailable.connect(this, &CameraDevice::metadataAvailable);
 	camera_->disconnected.connect(this, &CameraDevice::cameraDisconnected);
+#ifdef HAVE_ANDROID_OS
+	mBufferAdapter = std::make_shared<android::BufferAdapter>();
+#endif
 }
 
 CameraDevice::~CameraDevice() = default;
@@ -524,6 +535,12 @@ std::unique_ptr<CameraDevice> CameraDevice::create(unsigned int id,
  */
 int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
 {
+#ifdef HAVE_ANDROID_OS
+	if (!mBufferAdapter->init()) {
+		LOG(HAL, Error) << "Failed to initialize mBufferAdapter";
+		return -EINVAL;
+	}
+#endif
 	/*
 	 * Initialize orientation and facing side of the camera.
 	 *
@@ -739,8 +756,12 @@ const camera_metadata_t *CameraDevice::constructDefaultRequestSettings(int type)
 		captureIntent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
 		requestTemplate = capabilities_.requestTemplateManual();
 		break;
-	/* \todo Implement templates generation for the remaining use cases. */
+	/* \todo Debug the exception of android.camera.cts.api25test.EnableZslTest. */
 	case CAMERA3_TEMPLATE_ZERO_SHUTTER_LAG:
+		captureIntent = ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG;
+		requestTemplate = capabilities_.requestTemplateZsl();
+		break;
+	/* \todo Implement templates generation for the remaining use cases. */
 	default:
 		LOG(HAL, Error) << "Unsupported template request type: " << type;
 		return nullptr;
@@ -1007,7 +1028,7 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	if (settings.getEntry(ANDROID_CONTROL_AF_REGIONS, &entry)) {
 		const int32_t *data = entry.data.i32;
 		std::vector<Rectangle> afWindows;
-		for (size_t i = 0; i < entry.count; i++) {
+		for (size_t i = 0; i + 4 < entry.count; i += 5) {
 			size_t j = i * 5;
 			afWindows.push_back(Rectangle{
 				data[j], data[j + 1],
@@ -1102,8 +1123,8 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	}
 
 	if (settings.getEntry(ANDROID_CONTROL_AWB_MODE, &entry)) {
-		const int32_t *data = entry.data.i32;
-		controls.set(controls::AwbMode, static_cast<int>(data[0]));
+		const uint8_t *data = entry.data.u8;
+		controls.set(controls::AwbMode, data[0]);
 	}
 
 	if (settings.getEntry(ANDROID_CONTROL_AWB_LOCK, &entry)) {
@@ -1208,6 +1229,14 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	if (settings.getEntry(VENDOR_TAG_STILL_CAPTURE_MULTI_FRAME_NOISE_REDUCTION, &entry)) {
 		const uint8_t *data = entry.data.u8;
 		controls.set(controls::draft::StillCaptureMultiFrameNoiseReduction, static_cast<bool>(data[0]));
+	}
+
+	if (settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry) &&
+	    entry.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
+		if (settings.getEntry(ANDROID_CONTROL_ENABLE_ZSL, &entry)) {
+			const uint8_t *data = entry.data.u8;
+			controls.set(controls::draft::EnableZsl, static_cast<bool>(data[0]));
+		}
 	}
 
 	return 0;
@@ -1322,8 +1351,13 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
 	 * The descriptor and the associated memory reserved here are freed
 	 * at request complete time.
 	 */
+#ifdef HAVE_ANDROID_OS
+	auto descriptor = std::make_unique<Camera3RequestDescriptor>(camera_.get(),
+								     mBufferAdapter, camera3Request);
+#else
 	auto descriptor = std::make_unique<Camera3RequestDescriptor>(camera_.get(),
 								     camera3Request);
+#endif
 
 	/*
 	 * \todo The Android request model is incremental, settings passed in
@@ -1528,83 +1562,65 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
 	return 0;
 }
 
-void CameraDevice::partialResultComplete(Request *request, Result *result)
+void CameraDevice::bufferComplete(libcamera::Request *request, libcamera::FrameBuffer *frameBuffer)
 {
-	ASSERT(!result->buffers().empty() || !result->metadata().empty());
-
 	Camera3RequestDescriptor *descriptor =
 		reinterpret_cast<Camera3RequestDescriptor *>(request->cookie());
 
 	descriptor->partialResults_.emplace_back(new Camera3ResultDescriptor(descriptor));
 	Camera3ResultDescriptor *camera3Result = descriptor->partialResults_.back().get();
 
-	const ControlList &metadata = result->metadata();
-	if (!metadata.empty()) {
-		/*
-		 * Notify shutter as soon as we have received SensorTimestamp.
-		 */
-		const auto &timestamp = metadata.get(controls::SensorTimestamp);
-		if (timestamp) {
-			notifyShutter(descriptor->frameNumber_, *timestamp);
-			LOG(HAL, Debug) << "Request " << request->cookie() << " notifies shutter";
-		}
-
-		camera3Result->resultMetadata_ = getPartialResultMetadata(metadata);
-	}
-
 	for (auto &buffer : descriptor->buffers_) {
 		CameraStream *cameraStream = buffer.stream;
-		for (auto *frameBuffer : result->buffers()) {
-			if (buffer.srcBuffer != frameBuffer &&
-			    buffer.frameBuffer.get() != frameBuffer)
-				continue;
+		if (buffer.srcBuffer != frameBuffer &&
+		    buffer.frameBuffer.get() != frameBuffer)
+			continue;
 
-			buffer.result = camera3Result;
-			camera3Result->buffers_.emplace_back(&buffer);
+		buffer.result = camera3Result;
+		camera3Result->buffers_.emplace_back(&buffer);
 
-			StreamBuffer::Status status = StreamBuffer::Status::Success;
-			if (frameBuffer->metadata().status != FrameMetadata::FrameSuccess) {
-				status = StreamBuffer::Status::Error;
-			}
-			setBufferStatus(buffer, status);
+		StreamBuffer::Status status = StreamBuffer::Status::Success;
+		if (frameBuffer->metadata().status != FrameMetadata::FrameSuccess) {
+			status = StreamBuffer::Status::Error;
+		}
+		setBufferStatus(buffer, status);
 
-			switch (cameraStream->type()) {
-			case CameraStream::Type::Direct: {
-				ASSERT(buffer.frameBuffer.get() == frameBuffer);
-				/*
-				 * Streams of type Direct have been queued to the
-				 * libcamera::Camera and their acquire fences have
-				 * already been waited on by the library.
-				 */
-				std::unique_ptr<Fence> fence = buffer.frameBuffer->releaseFence();
-				if (fence)
-					buffer.fence = fence->release();
+		switch (cameraStream->type()) {
+		case CameraStream::Type::Direct: {
+			ASSERT(buffer.frameBuffer.get() == frameBuffer);
+			/*
+			 * Streams of type Direct have been queued to the
+			 * libcamera::Camera and their acquire fences have
+			 * already been waited on by the library.
+			 */
+			std::unique_ptr<Fence> fence = buffer.frameBuffer->releaseFence();
+			if (fence)
+				buffer.fence = fence->release();
+			break;
+		}
+		case CameraStream::Type::Mapped:
+		case CameraStream::Type::Internal:
+			ASSERT(buffer.srcBuffer == frameBuffer);
+			if (status == StreamBuffer::Status::Error)
 				break;
-			}
-			case CameraStream::Type::Mapped:
-			case CameraStream::Type::Internal:
-				ASSERT(buffer.srcBuffer == frameBuffer);
-				if (status == StreamBuffer::Status::Error)
-					break;
+
+			/*
+			 * Acquire fences of streams of type Internal and Mapped
+			 * will be handled during post-processing.
+			 */
+			camera3Result->pendingBuffersToProcess_.emplace_back(&buffer);
+
+			if (cameraStream->isJpegStream()) {
+				generateJpegExifMetadata(descriptor, &buffer);
 
 				/*
-				 * Acquire fences of streams of type Internal and Mapped
-				 * will be handled during post-processing.
+				 * Allocate for post-processor to fill
+				 * in JPEG related metadata.
 				 */
-				camera3Result->pendingBuffersToProcess_.emplace_back(&buffer);
-
-				if (cameraStream->isJpegStream()) {
-					generateJpegExifMetadata(descriptor, &buffer);
-
-					/*
-					 * Allocate for post-processor to fill
-					 * in JPEG related metadata.
-					 */
-					if (!camera3Result->resultMetadata_)
-						camera3Result->resultMetadata_ = getPartialResultMetadata(metadata);
-				}
-				break;
+				camera3Result->resultMetadata_ = getJpegPartialResultMetadata();
 			}
+
+			break;
 		}
 	}
 
@@ -1624,6 +1640,31 @@ void CameraDevice::partialResultComplete(Request *request, Result *result)
 
 	if (camera3Result->pendingBuffersToProcess_.empty())
 		checkAndCompleteReadyPartialResults(camera3Result);
+}
+
+void CameraDevice::metadataAvailable(libcamera::Request *request,
+				     const libcamera::ControlList &metadata)
+{
+	ASSERT(!metadata.empty());
+
+	Camera3RequestDescriptor *descriptor =
+		reinterpret_cast<Camera3RequestDescriptor *>(request->cookie());
+
+	descriptor->partialResults_.emplace_back(new Camera3ResultDescriptor(descriptor));
+	Camera3ResultDescriptor *camera3Result = descriptor->partialResults_.back().get();
+
+	/*
+	 * Notify shutter as soon as we have received SensorTimestamp.
+	 */
+	const auto &timestamp = metadata.get(controls::SensorTimestamp);
+	if (timestamp) {
+		notifyShutter(descriptor->frameNumber_, *timestamp);
+		LOG(HAL, Debug) << "Request " << request->cookie() << " notifies shutter";
+	}
+
+	camera3Result->resultMetadata_ = getPartialResultMetadata(metadata);
+
+	completePartialResultDescriptor(camera3Result);
 }
 
 void CameraDevice::requestComplete(Request *request)
@@ -1652,7 +1693,7 @@ void CameraDevice::requestComplete(Request *request)
 	 * the submission order of the requests. Create a result as the final
 	 * result which is guranteed be sent in order by CompleteRequestDescriptor().
 	 */
-	result->resultMetadata_ = getFinalResultMetadata(camera3Request->settings_,
+	result->resultMetadata_ = getFinalResultMetadata(camera3Request,
 							 request->metadata());
 	result->metadataPackIndex_ = CameraCapabilities::MaxMetadataPackIndex;
 
@@ -1854,15 +1895,21 @@ void CameraDevice::sendCaptureResult(Camera3ResultDescriptor *result) const
 		if (buffer->status == StreamBuffer::Status::Success)
 			status = CAMERA3_BUFFER_STATUS_OK;
 
+		camera3_stream_buffer_t outputBuffer = { buffer->stream->camera3Stream(),
+							 buffer->camera3Buffer, status,
+							 -1, buffer->fence.release() };
+
+#ifdef HAVE_ANDROID_OS
+		camera3_stream_buffer_t outputBufferInternal = outputBuffer;
+		mBufferAdapter->decodeStreamBufferPtr(&outputBufferInternal, &outputBuffer);
+#endif
 		/*
 		 * Pass the buffer fence back to the camera framework as
 		 * a release fence. This instructs the framework to wait
 		 * on the acquire fence in case we haven't done so
 		 * ourselves for any reason.
 		 */
-		resultBuffers.push_back({ buffer->stream->camera3Stream(),
-					  buffer->camera3Buffer, status,
-					  -1, buffer->fence.release() });
+		resultBuffers.push_back(outputBuffer);
 	}
 
 	camera3_capture_result_t captureResult = {};
@@ -1953,6 +2000,32 @@ void CameraDevice::notifyError(uint32_t frameNumber, camera3_stream_t *stream,
 	callbacks_->notify(callbacks_, &notify);
 }
 
+std::unique_ptr<CameraMetadata> CameraDevice::getJpegPartialResultMetadata() const
+{
+	/*
+         * Reserve more capacity for the JPEG metadata set by the post-processor.
+         * Currently: 8 entries, 82 bytes extra capaticy.
+         *
+         * ANDROID_JPEG_GPS_COORDINATES (double x 3) = 24 bytes
+         * ANDROID_JPEG_GPS_PROCESSING_METHOD (byte x 32) = 32 bytes
+         * ANDROID_JPEG_GPS_TIMESTAMP (int64) = 8 bytes
+         * ANDROID_JPEG_SIZE (int32_t) = 4 bytes
+         * ANDROID_JPEG_QUALITY (byte) = 1 byte
+         * ANDROID_JPEG_ORIENTATION (int32_t) = 4 bytes
+         * ANDROID_JPEG_THUMBNAIL_QUALITY (byte) = 1 byte
+         * ANDROID_JPEG_THUMBNAIL_SIZE (int32 x 2) = 8 bytes
+         * Total bytes for JPEG metadata: 82
+         */
+	std::unique_ptr<CameraMetadata> resultMetadata =
+		std::make_unique<CameraMetadata>(8, 82);
+	if (!resultMetadata->isValid()) {
+		LOG(HAL, Error) << "Failed to allocate result metadata";
+		return nullptr;
+	}
+
+	return resultMetadata;
+}
+
 std::unique_ptr<CameraMetadata>
 CameraDevice::getPartialResultMetadata(const ControlList &metadata) const
 {
@@ -2020,6 +2093,11 @@ CameraDevice::getPartialResultMetadata(const ControlList &metadata) const
 	if (metadata.contains(controls::draft::LENS_FOCUS_DISTANCE)) {
 		const auto &lensFocusDistance = metadata.get(controls::draft::LensFocusDistance);
 		resultMetadata->addEntry(ANDROID_LENS_FOCUS_DISTANCE, lensFocusDistance.value_or(0));
+	}
+
+	if (metadata.contains(controls::draft::LENS_FOCUS_RANGE)) {
+		const auto &lensFocusRange = metadata.get(controls::draft::LensFocusRange);
+		resultMetadata->addEntry(ANDROID_LENS_FOCUS_RANGE, *lensFocusRange);
 	}
 
 	if (metadata.contains(controls::ANALOGUE_GAIN)) {
@@ -2169,8 +2247,9 @@ void CameraDevice::generateJpegExifMetadata(Camera3RequestDescriptor *request,
  * Produce a result metadata for the final result.
  */
 std::unique_ptr<CameraMetadata>
-CameraDevice::getFinalResultMetadata(const CameraMetadata &settings,
-				     const libcamera::ControlList &metadata) const
+CameraDevice::getFinalResultMetadata(
+	Camera3RequestDescriptor *camera3Request,
+	const libcamera::ControlList &metadata) const
 {
 	camera_metadata_ro_entry_t entry;
 	bool found;
@@ -2194,6 +2273,18 @@ CameraDevice::getFinalResultMetadata(const CameraMetadata &settings,
 		LOG(HAL, Error) << "Failed to allocate result metadata";
 		return nullptr;
 	}
+
+	std::unordered_set<uint32_t> tagsToAvoid;
+	for (const auto &partialResult : camera3Request->partialResults_) {
+		if (!partialResult->resultMetadata_) continue;
+
+		for (auto tag : kDuplicatedMetadata) {
+			if (partialResult->resultMetadata_->hasEntry(tag))
+				tagsToAvoid.insert(tag);
+		}
+	}
+
+	resultMetadata->addTagsToAvoid(tagsToAvoid);
 
 	if (!metadata.contains(controls::draft::AE_STATE))
 		resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE,
@@ -2227,6 +2318,8 @@ CameraDevice::getFinalResultMetadata(const CameraMetadata &settings,
 	int32_t value32 = 0;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
 				 value32);
+
+	const CameraMetadata &settings = camera3Request->settings_;
 
 	if (settings.getEntry(ANDROID_CONTROL_AE_LOCK, &entry)) {
 		value = *entry.data.u8;
@@ -2449,6 +2542,15 @@ void CameraDevice::cameraDisconnected()
 
 void CameraDevice::queryManufacturerInfo()
 {
+#ifdef HAVE_ANDROID_OS
+	char model[255] = { '\0' };
+	property_get("ro.product.model", model, defaultModel_.c_str());
+	model_ = model;
+
+	char maker[255] = { '\0' };
+	property_get("ro.product.manufacturer", maker, defaultMaker_.c_str());
+	maker_ = maker;
+#else
 	/* \todo Support getting properties on Android */
 	std::ifstream fstream("/var/cache/camera/camera.prop");
 	if (!fstream.is_open())
@@ -2467,4 +2569,5 @@ void CameraDevice::queryManufacturerInfo()
 		else if (!key.compare("ro.product.manufacturer"))
 			maker_ = val;
 	}
+#endif
 }
